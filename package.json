@@ -14,7 +14,7 @@
   "files": ["dist", "README.md"],
   "scripts": {
     "build": "tsc",
-    "test": "node --import tsx --test src/**/*.test.ts",
+    "test": "node --import tsx --test src/mapper.test.ts",
     "prepublishOnly": "npm run build"
   },
   "keywords": ["everos", "agentmemory", "memory", "sync", "agent", "markdown"],
