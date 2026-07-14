@@ -1,0 +1,30 @@
+{
+  "name": "@agentmemory/everos-sync",
+  "version": "1.0.0",
+  "description": "Bidirectional sync bridge between agentmemory and EverOS — auto-captured observations flow into Markdown-backed persistent storage",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md"],
+  "scripts": {
+    "build": "tsc",
+    "test": "node --import tsx --test src/**/*.test.ts",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": ["everos", "agentmemory", "memory", "sync", "agent", "markdown"],
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.7.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
