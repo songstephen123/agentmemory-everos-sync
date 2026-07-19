@@ -55,6 +55,8 @@ export const DEFAULT_CONFIG: SyncConfig = {
   flushIntervalMs: 30000,
   syncTypes: [
     "file_read",
+    "file_write",
+    "file_edit",
     "write",
     "edit",
     "command_run",

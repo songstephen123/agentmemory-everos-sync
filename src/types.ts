@@ -139,6 +139,8 @@ export interface EverOSMemoryGetResponse {
 
 export type ObservationType =
   | "file_read"
+  | "file_write"
+  | "file_edit"
   | "write"
   | "edit"
   | "command_run"

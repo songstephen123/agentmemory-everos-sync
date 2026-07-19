@@ -1,8 +1,8 @@
 /**
  * Integration script: bridges agentmemory → EverOS.
  *
- * Polls agentmemory's REST API for new observations, maps them to EverOS
- * message format, and pushes via EverOS REST API. Designed to run as a
+ * Polls agentmemory's REST API for new observations and pushes
+ * them to EverOS as memory messages. Designed to run as a
  * sidecar process alongside both services.
  *
  * Usage:
@@ -10,10 +10,8 @@
  */
 
 import { EverOSClient } from "./client.js";
-import { mapObservationToAddPayload } from "./mapper.js";
-import { resolveConfig } from "./config.js";
-import type { SyncConfig } from "./config.js";
-import { readFileSync } from "node:fs";
+import { SyncConfig, resolveConfig } from "./config.js";
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 
 // ── Config ──────────────────────────────────────────────────────────
@@ -40,64 +38,114 @@ function loadConfig(): SyncConfig {
   });
 }
 
-// ── Agentmemory API helpers ─────────────────────────────────────────
-
-interface AmObservation {
-  observationId: string;
-  sessionId: string;
-  type: string;
-  content: string;
-  project?: string;
-  agentId?: string;
-  timestamp?: string;
-  metadata?: Record<string, unknown>;
-}
+// ── Agentmemory API types ───────────────────────────────────────────
 
 interface AmSession {
   id: string;
-  observationCount: number;
   project?: string;
+  cwd?: string;
+  observationCount?: number;
+  startedAt?: string;
+  status?: string;
+  endedAt?: string;
+  updatedAt?: string;
 }
+
+interface AmObservation {
+  id: string;
+  sessionId: string;
+  timestamp: string;
+  type: string;
+  title: string;
+  subtitle?: string;
+  facts?: string[];
+  narrative?: string;
+  concepts?: string[];
+  files?: string[];
+  importance?: number;
+  confidence?: number;
+  agentId?: string;
+  project?: string;
+  hookType?: string;
+  raw?: Record<string, unknown>;
+}
+
+interface AmSessionsResponse {
+  sessions: AmSession[];
+}
+
+interface AmObservationsResponse {
+  observations: AmObservation[];
+}
+
+// ── Agentmemory API helpers ─────────────────────────────────────────
 
 async function fetchSessions(): Promise<AmSession[]> {
   const res = await fetch(`${AGENTMEMORY_URL}/agentmemory/sessions`);
   if (!res.ok) throw new Error(`Sessions fetch failed: ${res.status}`);
-  return res.json();
+  const data: AmSessionsResponse = await res.json();
+  return (data.sessions || []).filter((s) => s.id);
 }
 
-async function fetchObservations(
-  sessionId: string,
-): Promise<AmObservation[]> {
+async function fetchObservations(sessionId: string): Promise<AmObservation[]> {
   const res = await fetch(
-    `${AGENTMEMORY_URL}/agentmemory/observations?sessionId=${sessionId}`,
+    `${AGENTMEMORY_URL}/agentmemory/observations?sessionId=${encodeURIComponent(sessionId)}`,
   );
   if (!res.ok) throw new Error(`Observations fetch failed: ${res.status}`);
-  const data = await res.json();
-  return data.observations || data || [];
-}
-
-async function fetchSessionObservations(
-  sessionId: string,
-): Promise<AmObservation[]> {
-  // Try the replay endpoint to get full session data
-  const res = await fetch(
-    `${AGENTMEMORY_URL}/agentmemory/replay/load`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sessionId }),
-    },
-  );
-  if (!res.ok) return [];
-  const data = await res.json();
+  const data: AmObservationsResponse = await res.json();
   return data.observations || [];
 }
 
-// ── Sync logic ──────────────────────────────────────────────────────
+// ── Format helpers ──────────────────────────────────────────────────
+
+function formatObservationContent(obs: AmObservation): string {
+  switch (obs.type) {
+    case "conversation":
+      return obs.narrative || obs.title;
+
+    case "command_run": {
+      const label = obs.subtitle || obs.title;
+      const detail = obs.narrative
+        ? obs.narrative.slice(0, 600)
+        : "";
+      return `[Tool: ${label}]\n${detail}`.trim();
+    }
+
+    case "file_read":
+    case "file_write":
+    case "file_edit": {
+      const files = (obs.files && obs.files.length > 0)
+        ? obs.files.map((f) => `\`${f}\``).join(", ")
+        : obs.subtitle || "";
+      const detail = obs.narrative
+        ? obs.narrative.slice(0, 400)
+        : "";
+      return `[${obs.type}: ${files}]\n${detail}`.trim();
+    }
+
+    case "error": {
+      const label = obs.subtitle || obs.title;
+      const detail = obs.narrative
+        ? obs.narrative.slice(0, 600)
+        : "";
+      return `[Error: ${label}]\n${detail}`.trim();
+    }
+
+    default: {
+      const label = obs.subtitle || obs.title;
+      const detail = obs.narrative
+        ? obs.narrative.slice(0, 400)
+        : (obs.facts || []).slice(0, 3).join("; ");
+      return `[${obs.type}: ${label}]\n${detail}`.trim();
+    }
+  }
+}
+
+// ── Sync state ──────────────────────────────────────────────────────
 
 interface SyncState {
   lastSyncedAt: string;
-  syncedObservationIds: Set<string>;
+  syncedObservationIds: string[];
 }
 
 function loadState(): SyncState {
@@ -109,28 +157,49 @@ function loadState(): SyncState {
     const parsed = JSON.parse(raw);
     return {
       lastSyncedAt: parsed.lastSyncedAt || "1970-01-01T00:00:00Z",
-      syncedObservationIds: new Set(parsed.syncedObservationIds || []),
+      syncedObservationIds: parsed.syncedObservationIds || [],
     };
   } catch {
     return {
       lastSyncedAt: "1970-01-01T00:00:00Z",
-      syncedObservationIds: new Set(),
+      syncedObservationIds: [],
     };
   }
 }
 
 function saveState(state: SyncState): void {
-  const { writeFileSync, mkdirSync } = require("node:fs");
   const dir = resolve(process.env.HOME || "~", ".agentmemory");
   mkdirSync(dir, { recursive: true });
-  writeFileSync(
-    resolve(dir, "sync-state.json"),
-    JSON.stringify({
-      lastSyncedAt: state.lastSyncedAt,
-      syncedObservationIds: Array.from(state.syncedObservationIds),
-    }, null, 2),
-  );
+  writeFileSync(resolve(dir, "sync-state.json"), JSON.stringify(state, null, 2));
 }
+
+// ── Sync logic ──────────────────────────────────────────────────────
+
+function resolveAppId(project: string | undefined, config: SyncConfig): string {
+  if (project && config.appMapping[project]) return config.appMapping[project];
+  return "agentmemory";
+}
+
+function resolveProjectId(project: string | undefined, _config: SyncConfig): string {
+  if (project) {
+    const segments = project.replace(/\/$/, "").split("/");
+    return segments[segments.length - 1] || "default";
+  }
+  return "default";
+}
+
+function resolveUserId(config: SyncConfig): string {
+  return config.userIdMapping["claude-code"] || "oao";
+}
+
+/** Map observation type to conversation role for agent trajectory structure. */
+function obsRole(obsType: string): "user" | "assistant" {
+  if (obsType === "conversation") return "user";
+  return "assistant";
+}
+
+/** Max observations per memcell to keep LLM processing under timeout. */
+const CHUNK_SIZE = 20;
 
 async function syncOnce(): Promise<number> {
   const config = loadConfig();
@@ -144,80 +213,83 @@ async function syncOnce(): Promise<number> {
   });
 
   const state = loadState();
+  const syncedIds = new Set(state.syncedObservationIds);
   let synced = 0;
 
   try {
     const sessions = await fetchSessions();
-    console.log(`[bridge] Found ${sessions.length} sessions`);
 
     for (const session of sessions) {
-      if (session.observationCount === 0) continue;
+      if ((session.observationCount ?? 1) === 0) continue;
 
-      const observations = await fetchSessionObservations(session.id);
+      const observations = await fetchObservations(session.id);
       if (observations.length === 0) continue;
 
       const newObs = observations.filter(
-        (o) => !state.syncedObservationIds.has(o.observationId),
+        (o) => !syncedIds.has(o.id) && config.syncTypes.includes(o.type as any),
       );
-
       if (newObs.length === 0) continue;
 
-      // Group by session and map to EverOS messages
-      const messages = [];
-      for (const obs of newObs) {
+      const appId = resolveAppId(session.project, config);
+      const projectId = resolveProjectId(session.project, config);
+      const userId = resolveUserId(config);
+
+      // Sort by timestamp to preserve causal order within a memcell.
+      newObs.sort((a, b) => {
+        const ta = new Date(a.timestamp).getTime();
+        const tb = new Date(b.timestamp).getTime();
+        return isNaN(ta) || isNaN(tb) ? 0 : ta - tb;
+      });
+
+      // Build multi-turn messages: one memcell per session-sync-cycle that
+      // preserves the user / assistant turn structure EverOS's
+      // AgentCaseExtractor expects. Chunk into smaller batches so the LLM
+      // pipeline stays under the HTTP timeout.
+      const messages = newObs.map((obs) => {
+        const role = obsRole(obs.type);
+        let timestampMs: number;
         try {
-          const payload = mapObservationToAddPayload(obs as any, config);
-          messages.push({
-            sender_id: payload.senderId,
-            role: payload.role as "user" | "assistant" | "tool",
-            timestamp: payload.timestampMs || Date.now(),
-            content: payload.content,
-          });
+          timestampMs = new Date(obs.timestamp).getTime();
+          if (isNaN(timestampMs)) timestampMs = Date.now();
         } catch {
-          // Skip unmappable observations
+          timestampMs = Date.now();
+        }
+        return {
+          senderId: userId,
+          role,
+          timestampMs,
+          content: formatObservationContent(obs),
+        };
+      });
+
+      let sessionFailed = false;
+      for (let i = 0; i < messages.length; i += CHUNK_SIZE) {
+        const chunk = messages.slice(i, i + CHUNK_SIZE);
+        try {
+          await client.addMemories(session.id, chunk, { appId, projectId });
+        } catch (err) {
+          console.warn(
+            `[bridge] Failed to sync chunk for session ${session.id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          sessionFailed = true;
+          break;
         }
       }
 
-      if (messages.length === 0) continue;
+      if (sessionFailed) continue;
 
-      // Push to EverOS
-      const appId = config.appMapping[session.project || ""] || "agentmemory";
-      const projectId =
-        config.projectMapping[session.project || ""] ||
-        session.project?.split("/").pop() ||
-        "default";
+      for (const obs of newObs) syncedIds.add(obs.id);
+      synced += newObs.length;
 
       try {
-        for (const msg of messages) {
-          await client.addMemory(
-            session.id,
-            msg.sender_id,
-            msg.content,
-            {
-              role: msg.role,
-              appId,
-              projectId,
-              timestampMs: msg.timestamp,
-            },
-          );
-        }
         await client.flushMemory(session.id, appId, projectId);
-
-        for (const obs of newObs) {
-          state.syncedObservationIds.add(obs.observationId);
-        }
-        synced += newObs.length;
-        console.log(
-          `[bridge] Synced ${newObs.length} obs from session ${session.id}`,
-        );
-      } catch (err) {
-        console.warn(
-          `[bridge] Failed to sync session ${session.id}: ${err instanceof Error ? err.message : String(err)}`,
-        );
+      } catch {
+        // best-effort
       }
     }
 
     state.lastSyncedAt = new Date().toISOString();
+    state.syncedObservationIds = Array.from(syncedIds);
     saveState(state);
   } catch (err) {
     console.error(
@@ -244,7 +316,6 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Continuous sync loop
   const interval = parseInt(
     args.find((a) => a.startsWith("--interval-ms="))?.split("=")[1] ||
       String(POLL_INTERVAL_MS),
@@ -262,10 +333,8 @@ async function main(): Promise<void> {
     }
   };
 
-  // Initial sync
   await tick();
 
-  // Schedule periodic syncs
   setInterval(tick, interval);
 }
 

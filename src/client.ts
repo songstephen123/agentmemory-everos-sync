@@ -210,6 +210,39 @@ export class EverOSClient {
     );
   }
 
+  async addMemories(
+    sessionId: string,
+    messages: {
+      senderId: string;
+      senderName?: string | null;
+      role: "user" | "assistant" | "tool";
+      timestampMs: number;
+      content: string;
+    }[],
+    options?: {
+      appId?: string;
+      projectId?: string;
+    },
+  ): Promise<EverOSApiResponse<EverOSMemoryAddResponse>> {
+    const body: EverOSMemoryAddRequest = {
+      session_id: sessionId,
+      app_id: options?.appId ?? "default",
+      project_id: options?.projectId ?? "default",
+      messages: messages.map((m) => ({
+        sender_id: m.senderId,
+        sender_name: m.senderName ?? null,
+        role: m.role,
+        timestamp: m.timestampMs,
+        content: m.content,
+      })),
+    };
+    return this.request<EverOSApiResponse<EverOSMemoryAddResponse>>(
+      "POST",
+      "/api/v1/memory/add",
+      body,
+    );
+  }
+
   async flushMemory(
     sessionId: string,
     appId = "default",
