@@ -198,8 +198,46 @@ function obsRole(obsType: string): "user" | "assistant" {
   return "assistant";
 }
 
-/** Max observations per memcell to keep LLM processing under timeout. */
-const CHUNK_SIZE = 20;
+/** Split messages into trajectory-aligned chunks for AgentCaseExtractor compatibility.
+ *  Each chunk must: start with a user message, end with an assistant message.
+ *  When a trajectory exceeds maxSize, it is split at the last assistant boundary. */
+const MAX_CHUNK_SIZE = 10;
+
+function chunkMessages(
+  messages: { senderId: string; role: "user" | "assistant"; timestampMs: number; content: string }[],
+): (typeof messages)[] {
+  const chunks: (typeof messages)[] = [];
+
+  function pushSegment(segStart: number, segEnd: number): void {
+    // Split oversized segments at intermediate assistant boundaries.
+    while (segEnd - segStart > MAX_CHUNK_SIZE) {
+      let cut = Math.min(segStart + MAX_CHUNK_SIZE, segEnd);
+      while (cut > segStart && messages[cut - 1].role !== "assistant") cut--;
+      if (cut <= segStart) cut = Math.min(segStart + MAX_CHUNK_SIZE, segEnd);
+      chunks.push(messages.slice(segStart, cut));
+      segStart = cut;
+    }
+    if (segStart < segEnd) {
+      chunks.push(messages.slice(segStart, segEnd));
+    }
+  }
+
+  let start = 0;
+  for (let i = 1; i < messages.length; i++) {
+    if (messages[i].role === "user" && messages[i - 1].role === "assistant") {
+      pushSegment(start, i);
+      start = i;
+    }
+  }
+  if (start < messages.length) {
+    const last = messages[messages.length - 1];
+    if (last.role === "assistant") {
+      pushSegment(start, messages.length);
+    }
+  }
+
+  return chunks;
+}
 
 async function syncOnce(): Promise<number> {
   const config = loadConfig();
@@ -262,9 +300,11 @@ async function syncOnce(): Promise<number> {
         };
       });
 
+      const chunks = chunkMessages(messages);
+      if (chunks.length === 0) continue;
+
       let sessionFailed = false;
-      for (let i = 0; i < messages.length; i += CHUNK_SIZE) {
-        const chunk = messages.slice(i, i + CHUNK_SIZE);
+      for (const chunk of chunks) {
         try {
           await client.addMemories(session.id, chunk, { appId, projectId });
         } catch (err) {
